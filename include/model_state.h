@@ -348,21 +348,25 @@ private:
     void PrintGeOptions();
 };
 
+// 维度/维度名打印。两者都可能为空（如 rank-0 标量张量、无符号维度信息），
+// 因此不能用 "先补 ', ' 再 erase(end()-2)" 的写法：空容器时 erase 会越界。
 template <typename T1, typename T2>
 void PrintVector(const std::vector<T1> &vec, const std::string &name, const std::vector<T2> &dimname)
 {
     std::string message{"["};
-    for (auto &v : vec) {
-        message += std::to_string(v);
-        message += ", ";
+    for (size_t i = 0; i < vec.size(); i++) {
+        if (i != 0) {
+            message += ", ";
+        }
+        message += std::to_string(vec[i]);
     }
-    message.erase(message.end() - 2, message.end());
     message += "]\n";
-    for (auto &v : dimname) {
-        message += v;
-        message += ", ";
+    for (size_t i = 0; i < dimname.size(); i++) {
+        if (i != 0) {
+            message += ", ";
+        }
+        message += dimname[i];
     }
-    message.erase(message.end() - 2, message.end());
     LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE, (name + ": " + message).c_str());
 }
 

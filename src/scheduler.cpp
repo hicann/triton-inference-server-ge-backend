@@ -82,16 +82,26 @@ std::vector<Scheduler::GroupLoadInfo> Scheduler::CreateGroupLoadInfo(
 }
 
 // 找到候选组（负载最小的组）
+// selected_per_group 在选实例的循环里持续更新，必须实时读取；
+// GroupLoadInfo::selected_count 只是创建时的快照，用它比较会让每轮负载恒为 0，
+// 结果请求永远落在第一个候选组（issue #74）。
 std::vector<Scheduler::GroupLoadInfo *> Scheduler::FindCandidateGroups(
-    std::vector<Scheduler::GroupLoadInfo> &group_infos)
+    std::vector<Scheduler::GroupLoadInfo> &group_infos,
+    const std::unordered_map<int, int> &selected_per_group)
 {
     if (group_infos.empty())
         return {};
 
+    auto total_load_of = [&selected_per_group](const Scheduler::GroupLoadInfo &info) {
+        auto it = selected_per_group.find(info.group_id);
+        int selected = (it == selected_per_group.end()) ? 0 : it->second;
+        return info.current_load + selected;
+    };
+
     // 找到最小负载
     int min_total_load = INT_MAX;
     for (const auto &info : group_infos) {
-        int total_load = info.current_load + info.selected_count;
+        int total_load = total_load_of(info);
         if (total_load < min_total_load) {
             min_total_load = total_load;
         }
@@ -100,7 +110,7 @@ std::vector<Scheduler::GroupLoadInfo *> Scheduler::FindCandidateGroups(
     // 收集所有达到最小负载的组
     std::vector<Scheduler::GroupLoadInfo *> candidates;
     for (auto &info : group_infos) {
-        if ((info.current_load + info.selected_count) == min_total_load) {
+        if (total_load_of(info) == min_total_load) {
             candidates.push_back(&info);
         }
     }
@@ -143,7 +153,7 @@ Scheduler::Instance *Scheduler::SelectSingleInstance(std::vector<Scheduler::Grou
                                                      std::unordered_map<int, int> &selected_per_group,
                                                      aclrtContext target_context)
 {
-    auto candidate_groups = FindCandidateGroups(group_infos);
+    auto candidate_groups = FindCandidateGroups(group_infos, selected_per_group);
     if (candidate_groups.empty())
         return nullptr;
 
@@ -155,15 +165,11 @@ Scheduler::Instance *Scheduler::SelectSingleInstance(std::vector<Scheduler::Grou
         selected_instance = SelectFirstAvailableInstance(candidate_groups);
     }
 
-    // 更新选择计数
+    // 更新选择计数：只累加被选中实例所属的组。
+    // 原实现对每个候选组都加一，各组 selected_count 同步增长，负载比较恒等，
+    // 请求会一直落在第一个候选组上，多卡场景退化为单卡。
     if (selected_instance) {
-        // 找到selected_instance所在的组
-        for (auto &group_info : group_infos) {
-            // 这里需要根据实例找到组ID，可能需要额外的映射
-            // 简化处理：假设我们可以通过某种方式知道实例的组ID
-            // 在实际实现中，可能需要维护实例到组的映射
-            selected_per_group[group_info.group_id]++;
-        }
+        selected_per_group[selected_instance->group_id]++;
     }
 
     return selected_instance;

@@ -29,6 +29,7 @@
  */
 
 #include <cstdint>
+#include <exception>
 #include <string>
 #include "model_state.h"
 #include "model_instance_state.h"
@@ -132,8 +133,18 @@ TRITONSERVER_Error *TRITONBACKEND_ModelInstanceInitialize(TRITONBACKEND_ModelIns
 
     // Create a ModelInstanceState object and associate it with the
     // TRITONBACKEND_ModelInstance.
-    ModelInstanceState *instance_state;
-    RETURN_IF_ERROR(ModelInstanceState::Create(model_state, instance, &instance_state));
+    ModelInstanceState *instance_state = nullptr;
+    try {
+        RETURN_IF_ERROR(ModelInstanceState::Create(model_state, instance, &instance_state));
+    } catch (const std::exception &e) {
+        // C ABI 边界：配置解析/图加载阶段的异常不允许穿出，转成加载错误（issue #75/#76）
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR, (std::string("ModelInstanceState::Create threw: ") + e.what()).c_str());
+        return TRITONSERVER_ErrorNew(TRITONSERVER_ERROR_INTERNAL, e.what());
+    } catch (...) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR, "ModelInstanceState::Create threw an unknown exception");
+        return TRITONSERVER_ErrorNew(TRITONSERVER_ERROR_INTERNAL,
+                                     "ModelInstanceState::Create threw an unknown exception");
+    }
     RETURN_IF_ERROR(TRITONBACKEND_ModelInstanceSetState(instance, reinterpret_cast<void *>(instance_state)));
 
     return nullptr;  // success
@@ -172,7 +183,17 @@ TRITONSERVER_Error *TRITONBACKEND_ModelInstanceExecute(TRITONBACKEND_ModelInstan
                                            std::to_string(request_count) + " requests")
                                               .c_str());
 
-    int ret = instance_state->ProcessRequests(requests, request_count);
+    int ret = RET_ERR;
+    try {
+        ret = instance_state->ProcessRequests(requests, request_count);
+    } catch (const std::exception &e) {
+        // C ABI 边界：任何异常都不能穿过这里，否则 tritonserver 会直接退出（issue #75）
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR, (std::string("ProcessRequests threw exception: ") + e.what()).c_str());
+        return TRITONSERVER_ErrorNew(TRITONSERVER_ERROR_INTERNAL, e.what());
+    } catch (...) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR, "ProcessRequests threw an unknown exception");
+        return TRITONSERVER_ErrorNew(TRITONSERVER_ERROR_INTERNAL, "ProcessRequests threw an unknown exception");
+    }
     if (ret != RET_OK) {
         LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
                     (std::string("ProcessRequests fail please check triton log find error info")).c_str());

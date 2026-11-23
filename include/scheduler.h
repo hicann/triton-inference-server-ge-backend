@@ -117,7 +117,8 @@ private:
         const std::unordered_map<int, int> &selected_per_group);
 
     // 实例选择相关方法
-    std::vector<GroupLoadInfo *> FindCandidateGroups(std::vector<GroupLoadInfo> &group_infos);
+    std::vector<GroupLoadInfo *> FindCandidateGroups(std::vector<GroupLoadInfo> &group_infos,
+                                                     const std::unordered_map<int, int> &selected_per_group);
     Instance *FindInstanceWithSameContext(const std::vector<GroupLoadInfo *> &candidate_groups,
                                           aclrtContext target_context);
     Instance *SelectFirstAvailableInstance(std::vector<GroupLoadInfo *> &candidate_groups);

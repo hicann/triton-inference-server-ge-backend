@@ -944,8 +944,16 @@ int Inference::CheckInferenceResult(int success_count, int invalid_count, int to
     return RET_OK;
 }
 
+// 执行前绑定 aclrtContext。instances 为空表示调度器没拿到任何可用实例
+// （instance_exec_blocks/device_exec_blocks 被配成 0 时会出现），
+// 此时直接解引用 instances[0] 会让进程在请求阶段崩溃。
 int Inference::SetInferenceContext(const std::vector<Scheduler::Instance *> &instances)
 {
+    if (instances.empty()) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    "no available scheduler instance, check instance_exec_blocks/device_exec_blocks config");
+        return RET_ERR;
+    }
     aclrtContext nowContext;
     aclrtGetCurrentContext(&nowContext);
     if (nowContext != instances[0]->context) {
@@ -968,7 +976,9 @@ int Inference::PrepareInferenceData(int batch_total, const std::vector<TRITONBAC
     }
 
     // 计算未知维度
-    CalcNegativeOne();
+    if (CalcNegativeOne() != RET_OK) {
+        return RET_ERR;
+    }
 
     // 准备输出缓冲区
     if (PrepareOutputBuffersV2(outhost_buffer_, outsize, outhost_line_size_, batch_total) != RET_OK) {
@@ -1251,16 +1261,31 @@ int Inference::Calculate(int a, int b, char op)
 }
 
 // 主函数：计算表达式
-int Inference::GetDimNum(const std::map<std::string, int> &values, const std::string &formula)
+// 表达式求值内部会 throw runtime_error（除零、非法运算符、空表达式等），
+// 异常一旦穿过 TRITONBACKEND_* 的 C ABI 边界就会让 tritonserver 进程直接退出，
+// 因此这里统一 catch 并返回错误码，由调用方转成请求级别的错误响应。
+int Inference::GetDimNum(const std::map<std::string, int> &values, const std::string &formula, int &dim_num)
 {
-    // 步骤1：替换变量名为对应的数值
-    string processedFormula = ReplaceVariables(formula, values);
+    try {
+        // 步骤1：替换变量名为对应的数值
+        string processedFormula = ReplaceVariables(formula, values);
 
-    // 步骤2：将中缀表达式转换为后缀表达式
-    vector<string> postfix = InfixToPostfix(processedFormula);
+        // 步骤2：将中缀表达式转换为后缀表达式
+        vector<string> postfix = InfixToPostfix(processedFormula);
 
-    // 步骤3：计算后缀表达式
-    return EvaluatePostfix(postfix);
+        // 步骤3：计算后缀表达式
+        dim_num = EvaluatePostfix(postfix);
+    } catch (const std::exception &e) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    (std::string("failed to evaluate dimension expression \"") + formula + "\": " + e.what()).c_str());
+        return RET_ERR;
+    } catch (...) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    (std::string("failed to evaluate dimension expression \"") + formula + "\": unknown exception")
+                        .c_str());
+        return RET_ERR;
+    }
+    return RET_OK;
 }
 
 std::string Inference::ReplaceVariables(const std::string &formula, const std::map<std::string, int> &values)
@@ -1422,7 +1447,7 @@ void Inference::PrintOutputInfo(
     }
 }
 
-void Inference::CalcNegativeOne()
+int Inference::CalcNegativeOne()
 {
     // 打印输出张量初始维度
     PrintOutputDimensions();
@@ -1430,17 +1455,20 @@ void Inference::CalcNegativeOne()
     std::map<std::pair<size_t, size_t>, triton::backend::npu_ge::ModelState::Express> m1 =
         model_state_->GetInToOutMap();
     if (m1.size() == 0) {
-        return;
+        return RET_OK;
     }
 
     PrintOutputInfo(m1);
 
-    ProcessMapEntries(m1);
+    if (ProcessMapEntries(m1) != RET_OK) {
+        return RET_ERR;
+    }
 
     LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE, "Calculation of -1 completed");
 
     // 打印输出张量最终维度
     PrintOutputDimensions();
+    return RET_OK;
 }
 
 void Inference::PrintOutputDimensions()
@@ -1458,7 +1486,7 @@ void Inference::PrintOutputDimensions()
     }
 }
 
-void Inference::ProcessMapEntries(
+int Inference::ProcessMapEntries(
     const std::map<std::pair<size_t, size_t>, triton::backend::npu_ge::ModelState::Express> &m1)
 {
     for (auto &p1 : m1) {
@@ -1475,9 +1503,14 @@ void Inference::ProcessMapEntries(
         }
 
         // 计算并设置结果
-        output_tensor_info_[index.first].tensor_dims_[index.second] = GetDimNum(values1, ex.expressName);
+        int dim_num = 0;
+        if (GetDimNum(values1, ex.expressName, dim_num) != RET_OK) {
+            return RET_ERR;
+        }
+        output_tensor_info_[index.first].tensor_dims_[index.second] = dim_num;
         LogResult(index);
     }
+    return RET_OK;
 }
 
 void Inference::ProcessValuesWithBatchOffset(const ModelState::Express &ex, std::map<std::string, int> &values1)

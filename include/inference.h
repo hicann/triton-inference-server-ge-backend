@@ -84,10 +84,10 @@ public:
     bool IsOperator(char c);
     int GetPriority(char op);
     int Calculate(int a, int b, char op);
-    int GetDimNum(const std::map<std::string, int> &values, const std::string &formula);
+    int GetDimNum(const std::map<std::string, int> &values, const std::string &formula, int &dim_num);
     void PrintOutputInfo(const std::map<std::pair<size_t, size_t>, triton::backend::npu_ge::ModelState::Express> &m1);
     void PrintModelTensorInfo(const std::vector<ModelTensorInfo> &tensor_info);
-    void CalcNegativeOne();
+    int CalcNegativeOne();
     int HandleRequest(TRITONBACKEND_Request **requests, const uint32_t request_count);
     void SetBatchTaskAndResult(std::vector<TRITONBACKEND_Request *> &batch_tasks, std::vector<int> &batch_result,
                                TRITONBACKEND_Request **requests, int i);
@@ -95,7 +95,7 @@ public:
     std::vector<std::string> InfixToPostfix(const std::string &formula);
     int EvaluatePostfix(const std::vector<std::string> &postfix);
     void PrintOutputDimensions();
-    void ProcessMapEntries(const std::map<std::pair<size_t, size_t>, triton::backend::npu_ge::ModelState::Express> &m1);
+    int ProcessMapEntries(const std::map<std::pair<size_t, size_t>, triton::backend::npu_ge::ModelState::Express> &m1);
     void ProcessValuesWithBatchOffset(const ModelState::Express &ex, std::map<std::string, int> &values1);
     void ProcessValuesWithoutBatchOffset(const ModelState::Express &ex, std::map<std::string, int> &values1);
     void LogResult(const std::pair<size_t, size_t> &index);

@@ -28,6 +28,42 @@ std::map<size_t, string> GeDataTypeToModelConfigDataTypeMap = {
     {8, "TYPE_INT32"},  {9, "TYPE_INT64"},  {2, "TYPE_UINT8"}, {3, "TYPE_UINT16"},
     {4, "TYPE_UINT32"}, {5, "TYPE_UINT64"}, {1, "TYPE_BOOL"},  {13, "TYPE_STRING"}};
 
+// rank-0（标量）张量的 dims_ 为空，任何 dims_[0] 访问都会越界（issue #76）。
+bool HasEmptyDims(const std::vector<ModelState::OnnxTensorInfo> &tensors)
+{
+    for (const auto &tensor : tensors) {
+        if (tensor.dims_.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 解析执行块配置：必须是正整数。0 会让调度器选出 0 个实例，
+// 后续取 instances[0] 会越界崩溃（issue #77）；非数字则会让 std::stoi 抛异常。
+// 非法值这里统一告警并保留原默认值，避免把错误配置带进运行期。
+bool ParsePositiveInt(const std::string &raw, const char *name, int &value)
+{
+    try {
+        int parsed = std::stoi(raw);
+        if (parsed <= 0) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                        (std::string(name) + " must be a positive integer, got \"" + raw +
+                         "\", keep the default value")
+                            .c_str());
+            return false;
+        }
+        value = parsed;
+        return true;
+    } catch (const std::exception &e) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    (std::string(name) + " is not a valid integer: \"" + raw + "\" (" + e.what() +
+                     "), keep the default value")
+                        .c_str());
+        return false;
+    }
+}
+
 size_t GetType(ONNXTensorElementDataType type)
 {
     switch (type) {
@@ -369,7 +405,11 @@ void ModelState::ProcessDeviceIdsConfig()
 void ModelState::ProcessDeviceExecBlocksConfig()
 {
     if (GetConfig().count("device_exec_blocks")) {
-        device_exec_block_ = std::stoi(GetConfig().at("device_exec_blocks"));
+        int value = 0;
+        if (!ParsePositiveInt(GetConfig().at("device_exec_blocks"), "device_exec_blocks", value)) {
+            return;
+        }
+        device_exec_block_ = value;
         LOG_MESSAGE(
             TRITONSERVER_LOG_INFO,
             (std::string("backend-config set device_exec_blocks ") + GetConfig().at("device_exec_blocks")).c_str());
@@ -380,7 +420,11 @@ void ModelState::ProcessDeviceExecBlocksConfig()
 void ModelState::ProcessInstanceExecBlocksConfig()
 {
     if (GetConfig().count("instance_exec_blocks")) {
-        instance_exec_block_ = std::stoi(GetConfig().at("instance_exec_blocks"));
+        int value = 0;
+        if (!ParsePositiveInt(GetConfig().at("instance_exec_blocks"), "instance_exec_blocks", value)) {
+            return;
+        }
+        instance_exec_block_ = value;
         LOG_MESSAGE(
             TRITONSERVER_LOG_INFO,
             (std::string("backend-config set instance_exec_block_ ") + GetConfig().at("instance_exec_blocks")).c_str());
@@ -417,6 +461,22 @@ void ModelState::ParseModelParametersConfig()
         ParseParameterValue(params, "device_ids", device_ids_str_, device_ids_);
         ParseParameterValue(params, "device_exec_blocks", device_exec_block_);
         ParseParameterValue(params, "instance_exec_blocks", instance_exec_block_);
+        // 执行块必须是正整数：0 会让调度器选出 0 个实例，请求阶段越界崩溃（issue #77）。
+        // device_exec_blocks 的默认值 -1 表示"按实例数自动推导"，此处保留该语义。
+        if (device_exec_block_ == 0 || device_exec_block_ < -1) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                        (std::string("device_exec_blocks must be -1 or a positive integer, got ") +
+                         std::to_string(device_exec_block_) + ", fallback to -1")
+                            .c_str());
+            device_exec_block_ = -1;
+        }
+        if (instance_exec_block_ <= 0) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                        (std::string("instance_exec_blocks must be a positive integer, got ") +
+                         std::to_string(instance_exec_block_) + ", fallback to 1")
+                            .c_str());
+            instance_exec_block_ = 1;
+        }
         int tmp_infer_mode = static_cast<int>(infer_mode_);
         ParseParameterValue(params, "static_model", tmp_infer_mode);
         if (tmp_infer_mode == 1) {
@@ -550,7 +610,11 @@ void ModelState::InitializeBackendConfig(TRITONBACKEND_Model *triton_model)
 
 int ModelState::GetFirstDimNum()
 {
-    if (input_client_tensor_.size() > 0 && output_client_tensor_.size() > 0) {
+    // 空维度张量（rank-0）没有"首维度"，跳过取首维度的比较，
+    // 走下面的兜底分支返回 INT_MAX - 1，由 SetModelMode 判成 TENSOR_ZERO
+    // 并在加载阶段给出明确错误，而不是越界崩溃。
+    if (input_client_tensor_.size() > 0 && output_client_tensor_.size() > 0 &&
+        !HasEmptyDims(input_client_tensor_)) {
         int64_t compare = input_client_tensor_[0].dims_[0];
         int flag = 0;
         for (size_t i = 0; i < input_client_tensor_.size(); i++) {
@@ -564,7 +628,7 @@ int ModelState::GetFirstDimNum()
         }
         return compare;
     }
-    if (input_onnx_tensor_.size() > 0 && output_onnx_tensor_.size() > 0) {
+    if (input_onnx_tensor_.size() > 0 && output_onnx_tensor_.size() > 0 && !HasEmptyDims(input_onnx_tensor_)) {
         int64_t compare = input_onnx_tensor_[0].dims_[0];
         int flag = 0;
         for (size_t i = 0; i < input_onnx_tensor_.size(); i++) {
