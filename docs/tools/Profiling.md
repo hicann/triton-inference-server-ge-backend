@@ -68,6 +68,6 @@ msprof --export=on --output=./
 
 ##### profiling分析
 将profiling文件倒回本地，使用MindStudio Insight工具即可打开对模型执行过程进行分析。具体分析方法请参考昇腾相关文档。
-* MindStudio Insight 工具下载方法请参考 [性能调优方法论] 中附录部分。
+* MindStudio Insight 工具下载方法请参考 [CN_CLIP模型优化示例](../CN_CLIP模型优化示例.md#附录) 中的「MindStudio Insight 下载」章节。
 
 
