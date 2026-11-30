@@ -10,7 +10,7 @@
 ## 普通采集
 在程序启动后即开始进行采集，当主进程退出后进行数据整理打包。
 
-**优点：** 使用简单，当可控进行推理时可以使用次方式。
+**优点：** 使用简单，当可控进行推理时可以使用此方式。
 
 # 启动方法
 当前框架已集成相关能力， 支持两种启动方式。对应 **“dynamic”** 和 **“true”** 两种配置，当填写 **“dynamic”** 时，走动态采集；**“true”** 时走普通采集。
@@ -49,7 +49,7 @@ msprof --export=on --output=./
 ```bash
 msprof --dynamic=on --output=./profiling --model-execution=on --runtime-api=on --aicpu=on --sys-hardware-mem=on --sys-hardware-mem-freq=100 --aic-metrics=PipeUtilization --ai-core=on --pid={主进程ID}
 ```
-动态采集用户可以在需要采集时指定相关参数，比如调整aic-metrices、采集位置等， 其中**pid为triton主进程id**， 默认打开profiling时日志中会打印，也可以通过ps指令查看。  
+动态采集用户可以在需要采集时指定相关参数，比如调整aic-metrics、采集位置等， 其中**pid为triton主进程id**， 默认打开profiling时日志中会打印，也可以通过ps指令查看。
 ![](../figures/Profiling_3.png)   
 执行成功后，会出现如上提示。当需要执行采集时，输入 **start** 即可。此时将会生成相应的profiling文件。  
 ![](../figures/Profiling_4.png)  

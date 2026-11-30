@@ -275,12 +275,13 @@ ensemble_scheduling {
       input_map { key: "image"; value: "interm_image" }
       output_map { key: "unnorm_image_features"; value: "ensemble_feats" }
     }
+  ]
 }
 ```
 与预处理类似，我还可以在模型输出接后处理模型，将模型输出转为识别类别字符串，降低服务端传回数据量。
 
 CN_CLIP模型输入原始图片数据为RGB彩色图片，字节数为147KB，转为Numpy数组，字节数增加到588KB，是原来的四倍。分别测试CN_CLIP和使用的ENSEMBLE后的吞吐率：
-| Model | thoughput (infer/sec) |
+| Model | throughput (infer/sec) |
 |:------:|:-----:|
 | CN_CLIP | 836.831  |
 | ENSEMBLE | 847.627  |
