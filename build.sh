@@ -27,9 +27,18 @@ Options:
 EOF
 }
 
+require_option_value() {
+  if [ $# -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
+    echo "Option $1 requires a non-empty value" >&2
+    usage >&2
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --build-type)
+      require_option_value "$@"
       BUILD_TYPE="$2"
       if [[ "$BUILD_TYPE" != "Release" && "$BUILD_TYPE" != "Debug" ]]; then
         echo "Invalid build type: $BUILD_TYPE, valid values are Release or Debug" >&2
@@ -42,18 +51,26 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --tritonserver-version)
+      require_option_value "$@"
       TRITON_VERSION="$2"
       shift 2
       ;;
     --tritonserver-home-path)
+      require_option_value "$@"
       export TRITON_HOME_PATH="$2"
       shift 2
       ;;
     --onnxruntime-path)
+      require_option_value "$@"
       ONNXRUNTIME_ROOT="$2"
       shift 2
       ;;
     --cxx11-abi)
+      if [ $# -lt 2 ] || [ -z "${2-}" ]; then
+        echo "Option $1 requires a value (expected on|off|auto)" >&2
+        usage >&2
+        exit 1
+      fi
       case "${2-}" in
         auto)
           CXX11_ABI_OVERRIDE=""
