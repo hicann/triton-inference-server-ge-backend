@@ -79,12 +79,15 @@ stages:
           task_name: 'Compile_Ascend_ARM'
           image_version: ${{ jobs.JOB_image.outputs.Compile_Ascend_ARM }}
           arch: 'arm64'
-      # JOB_staticcheck_md_check:
-      #   name: CodeCheck_staticcheck_md_check
-      #   uses: .gitcode/workflows/staticcheck_action.yml
-      #   with:
-      #     check_type: 'md_check'
-      #     image_version: ${{ jobs.JOB_image.outputs.staticcheck }}
+      JOB_staticcheck_md_check:
+        permissions:
+          repository: read
+          id-token: write
+        name: CodeCheck_staticcheck_md_check
+        uses: .gitcode/workflows/staticcheck_action.yml
+        with:
+          check_type: 'md_check'
+          image_version: ${{ jobs.JOB_image.outputs.staticcheck }}
     pre:
       - type: auto
     fail-fast: true
