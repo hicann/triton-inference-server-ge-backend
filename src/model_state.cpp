@@ -42,13 +42,19 @@ bool HasEmptyDims(const std::vector<ModelState::OnnxTensorInfo> &tensors)
 // 解析执行块配置：必须是正整数。0 会让调度器选出 0 个实例，
 // 后续取 instances[0] 会越界崩溃（issue #77）；非数字则会让 std::stoi 抛异常。
 // 非法值这里统一告警并保留原默认值，避免把错误配置带进运行期。
-bool ParsePositiveInt(const std::string &raw, const char *name, int &value)
+bool ParseExactInt(const std::string &raw, const char *name, int &value)
 {
+    if (raw.empty()) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    (std::string(name) + " is empty, keep the default value").c_str());
+        return false;
+    }
     try {
-        int parsed = std::stoi(raw);
-        if (parsed <= 0) {
+        size_t parsed_len = 0;
+        int parsed = std::stoi(raw, &parsed_len);
+        if (parsed_len != raw.size()) {
             LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
-                        (std::string(name) + " must be a positive integer, got \"" + raw +
+                        (std::string(name) + " contains trailing non-integer characters: \"" + raw +
                          "\", keep the default value")
                             .c_str());
             return false;
@@ -62,6 +68,23 @@ bool ParsePositiveInt(const std::string &raw, const char *name, int &value)
                         .c_str());
         return false;
     }
+}
+
+bool ParsePositiveInt(const std::string &raw, const char *name, int &value)
+{
+    int parsed = 0;
+    if (!ParseExactInt(raw, name, parsed)) {
+        return false;
+    }
+    if (parsed <= 0) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    (std::string(name) + " must be a positive integer, got \"" + raw +
+                     "\", keep the default value")
+                        .c_str());
+        return false;
+    }
+    value = parsed;
+    return true;
 }
 
 size_t GetType(ONNXTensorElementDataType type)
@@ -86,6 +109,32 @@ size_t GetType(ONNXTensorElementDataType type)
         default:
             return static_cast<size_t>(TRITONSERVER_TYPE_INVALID);
     }
+}
+
+std::vector<std::string> Split(const std::string &s, char delimiter);
+
+bool ParseDeviceIdList(const std::string &raw, const char *name, std::vector<int> &device_ids)
+{
+    std::vector<int> parsed_ids;
+    std::vector<std::string> dev_ids_str = Split(raw, ',');
+    if (dev_ids_str.empty()) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    (std::string(name) + " contains no valid device IDs: \"" + raw + "\"").c_str());
+        return false;
+    }
+    for (const auto &dev_id_str : dev_ids_str) {
+        int dev_id = -1;
+        if (!ParseExactInt(dev_id_str, name, dev_id) || dev_id < 0) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                        (std::string(name) + " has invalid device ID: \"" + dev_id_str +
+                         "\", keep previous device_ids")
+                            .c_str());
+            return false;
+        }
+        parsed_ids.push_back(dev_id);
+    }
+    device_ids.swap(parsed_ids);
+    return true;
 }
 
 std::vector<std::string> Split(const std::string &s, char delimiter)
@@ -405,9 +454,8 @@ void ModelState::PrintModelConfig()
 void ModelState::ProcessDeviceIdsConfig()
 {
     if (GetConfig().count("device_ids")) {
-        std::vector<std::string> dev_ids_str = Split(GetConfig().at("device_ids"), ',');
-        for (const auto &dev_id_str : dev_ids_str) {
-            device_ids_.push_back(std::stoi(dev_id_str));
+        if (!ParseDeviceIdList(GetConfig().at("device_ids"), "device_ids", device_ids_)) {
+            return;
         }
         LOG_MESSAGE(TRITONSERVER_LOG_INFO,
                     (std::string("backend-config set device_ids ") + GetConfig().at("device_ids")).c_str());
@@ -530,13 +578,13 @@ void ModelState::PrintGeOptions()
 void ModelState::ParseParameterValue(common::TritonJson::Value &params, const std::string &key,
                                      std::string &output_value, std::vector<int> &output_ids)
 {
-    TRITONSERVER_Error *error = GetParameterValue(params, key, &output_value);
+    std::string raw_value;
+    TRITONSERVER_Error *error = GetParameterValue(params, key, &raw_value);
     if (error == nullptr) {
-        output_ids.clear();
-        std::vector<std::string> dev_ids_str = Split(output_value, ',');
-        for (const auto &dev_id_str : dev_ids_str) {
-            output_ids.push_back(std::stoi(dev_id_str));
+        if (!ParseDeviceIdList(raw_value, key.c_str(), output_ids)) {
+            return;
         }
+        output_value = raw_value;
         LOG_MESSAGE(TRITONSERVER_LOG_INFO, (std::string("parse ") + key + " " + output_value).c_str());
     } else {
         TRITONSERVER_ErrorDelete(error);
@@ -550,7 +598,7 @@ void ModelState::ParseParameterValue(common::TritonJson::Value &params, const st
     TRITONSERVER_Error *error = GetParameterValue(params, key, &tmp);
     if (error == nullptr) {
         LOG_MESSAGE(TRITONSERVER_LOG_INFO, (std::string("parse ") + key + " " + tmp).c_str());
-        output_value = std::stoi(tmp);
+        (void)ParseExactInt(tmp, key.c_str(), output_value);
     } else {
         TRITONSERVER_ErrorDelete(error);
     }
