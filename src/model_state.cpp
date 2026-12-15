@@ -571,6 +571,13 @@ void ModelState::FindModelFile()
         model_type_ = ModelState::ModelType::TENSORFLOW;
         return;
     }
+    // 离线模型：已经由 ATC 编译好，加载后不需再建图
+    model_file_ = FindFirstFile(std::string(runtime_modeldir_), ".om");
+    if (model_file_ != "") {
+        LOG_MESSAGE(TRITONSERVER_LOG_INFO, (std::string("find om path: ") + model_file_).c_str());
+        model_type_ = ModelState::ModelType::OM;
+        return;
+    }
 
     TRITONSERVER_Error *error =
         TRITONSERVER_ErrorNew(TRITONSERVER_ERROR_INTERNAL, "can't find model file in model path!");
@@ -578,6 +585,229 @@ void ModelState::FindModelFile()
     if (model_file_ == "") {
         throw std::runtime_error("Model file not found: dir path " + std::string(runtime_modeldir_));
     }
+}
+
+// ACL 的数据类型映射到 Triton 的 dtype 编号（与 data_type_map 一致）
+size_t AclDataTypeToTriton(aclDataType type)
+{
+    switch (type) {
+        case ACL_FLOAT: return data_type_map["TYPE_FP32"];
+        case ACL_FLOAT16: return data_type_map["TYPE_FP16"];
+        case ACL_INT8: return data_type_map["TYPE_INT8"];
+        case ACL_INT16: return data_type_map["TYPE_INT16"];
+        case ACL_INT32: return data_type_map["TYPE_INT32"];
+        case ACL_INT64: return data_type_map["TYPE_INT64"];
+        case ACL_UINT8: return data_type_map["TYPE_UINT8"];
+        case ACL_UINT16: return data_type_map["TYPE_UINT16"];
+        case ACL_UINT32: return data_type_map["TYPE_UINT32"];
+        case ACL_UINT64: return data_type_map["TYPE_UINT64"];
+        case ACL_BOOL: return data_type_map["TYPE_BOOL"];
+        // 返回 0 表示不支持：调用方必须报错，不能猜一个类型（猜错会让字节数算错）
+        default: return 0;
+    }
+}
+
+// 打印 OM 单个输入/输出的名称、维度与字节数
+void ModelState::LogOmIo(aclmdlDesc *desc, size_t index, const aclmdlIODims &dims, bool is_input)
+{
+    std::string dims_str;
+    for (size_t k = 0; k < dims.dimCount; k++) {
+        dims_str += std::to_string(dims.dims[k]) + " ";
+    }
+    const std::string &name = is_input ? input_onnx_tensor_[index].name_ : output_onnx_tensor_[index].name_;
+    const size_t bytes =
+        is_input ? aclmdlGetInputSizeByIndex(desc, index) : aclmdlGetOutputSizeByIndex(desc, index);
+    LOG_MESSAGE(TRITONSERVER_LOG_INFO,
+                (std::string("om ") + (is_input ? "input " : "output ") + std::to_string(index) + ": " + name +
+                 " dims[" + dims_str + "] size " + std::to_string(bytes))
+                    .c_str());
+}
+
+// 检查单个 OM 输入的动态维与 H/W 档位，返回空串表示通过。
+// 目前只支持"动态维在第 0 维、且仅一个输入带动态维"，其余组合明确拒绝。
+std::string ModelState::CheckOmInputDims(aclmdlDesc *desc, size_t index, const aclmdlIODims &dims, bool has_gear)
+{
+    if (has_gear) {
+        for (size_t k = 0; k < dims.dimCount; k++) {
+            if (dims.dims[k] != -1) {
+                continue;
+            }
+            if (k != 0) {
+                return "om input " + std::to_string(index) + " (" + input_onnx_tensor_[index].name_ +
+                       ") has dynamic dim at position " + std::to_string(k) +
+                       "; only the batch dim (position 0) is supported, recompile with a fixed shape or keep the "
+                       "dynamic dim first";
+            }
+            // aclmdlSetDynamicBatchSize 一次只作用于一个输入，第二个动态 batch 维会算出错值
+            if (om_gear_input_index_ != SIZE_MAX && om_gear_input_index_ != index) {
+                return "om has dynamic batch dim on more than one input (" +
+                       std::to_string(om_gear_input_index_) + " and " + std::to_string(index) +
+                       "); only a single dynamic batch dim is supported";
+            }
+            om_gear_input_index_ = index;
+        }
+    }
+    // H/W 动态档位走另一套接口（aclmdlSetDynamicHWSize），这里明确拒绝而不是运行期失败
+    aclmdlHW hw_info{};
+    if (aclmdlGetDynamicHW(desc, index, &hw_info) == ACL_SUCCESS && hw_info.hwCount > 0) {
+        return "om input " + std::to_string(index) + " (" + input_onnx_tensor_[index].name_ + ") has " +
+               std::to_string(hw_info.hwCount) +
+               " dynamic H/W gears, which are not supported; recompile with fixed height/width";
+    }
+    return std::string();
+}
+
+// 解析 OM 的输入元信息，返回空串表示成功
+std::string ModelState::ParseOmInputs(aclmdlDesc *desc, bool has_gear, size_t model_input_num)
+{
+    input_onnx_tensor_.resize(model_input_num);
+    for (size_t i = 0; i < model_input_num; i++) {
+        const size_t dtype = AclDataTypeToTriton(aclmdlGetInputDataType(desc, i));
+        if (dtype == 0) {
+            return "unsupported om input dtype at index " + std::to_string(i) + ", acl type " +
+                   std::to_string(static_cast<int>(aclmdlGetInputDataType(desc, i)));
+        }
+        aclmdlIODims dims{};
+        aclmdlGetInputDims(desc, i, &dims);
+        const char *name = aclmdlGetInputNameByIndex(desc, i);
+        input_onnx_tensor_[i].name_ = (name != nullptr) ? name : "";
+        input_onnx_tensor_[i].dtype_ = dtype;
+        input_onnx_tensor_[i].dims_.assign(dims.dims, dims.dims + dims.dimCount);
+
+        const std::string dim_error = CheckOmInputDims(desc, i, dims, has_gear);
+        if (!dim_error.empty()) {
+            return dim_error;
+        }
+        LogOmIo(desc, i, dims, true);
+    }
+    return std::string();
+}
+
+// 解析 OM 的输出元信息，返回空串表示成功
+std::string ModelState::ParseOmOutputs(aclmdlDesc *desc)
+{
+    const size_t output_num = aclmdlGetNumOutputs(desc);
+    output_onnx_tensor_.resize(output_num);
+    for (size_t i = 0; i < output_num; i++) {
+        const size_t out_dtype = AclDataTypeToTriton(aclmdlGetOutputDataType(desc, i));
+        if (out_dtype == 0) {
+            return "unsupported om output dtype at index " + std::to_string(i) + ", acl type " +
+                   std::to_string(static_cast<int>(aclmdlGetOutputDataType(desc, i)));
+        }
+        aclmdlIODims dims{};
+        aclmdlGetOutputDims(desc, i, &dims);
+        const char *name = aclmdlGetOutputNameByIndex(desc, i);
+        output_onnx_tensor_[i].name_ = (name != nullptr) ? name : "";
+        output_onnx_tensor_[i].dtype_ = out_dtype;
+        output_onnx_tensor_[i].dims_.assign(dims.dims, dims.dims + dims.dimCount);
+        LogOmIo(desc, i, dims, false);
+    }
+    return std::string();
+}
+
+// 记录动态 batch 档位与各 IO 的最大档字节数（ACL 要求按最大档准备 buffer）
+void ModelState::ParseOmGearInfo(aclmdlDesc *desc, const aclmdlBatch &batch_info, bool has_gear, size_t input_num,
+                                 size_t model_input_num, size_t output_num)
+{
+    om_batch_gears_.clear();
+    om_input_max_bytes_.clear();
+    om_output_max_bytes_.clear();
+    om_has_dynamic_gear_ = has_gear;
+    if (!has_gear) {
+        return;
+    }
+    std::string gears_str;
+    for (size_t i = 0; i < batch_info.batchCount; i++) {
+        om_batch_gears_.push_back(batch_info.batch[i]);
+        if (batch_info.batch[i] > om_max_batch_gear_) {
+            om_max_batch_gear_ = batch_info.batch[i];
+        }
+        gears_str += std::to_string(batch_info.batch[i]) + " ";
+    }
+    LOG_MESSAGE(TRITONSERVER_LOG_INFO, (std::string("om dynamic batch gears: ") + gears_str).c_str());
+
+    for (size_t i = 0; i < model_input_num; i++) {
+        om_input_max_bytes_.push_back(static_cast<int64_t>(aclmdlGetInputSizeByIndex(desc, i)));
+    }
+    for (size_t i = 0; i < output_num; i++) {
+        om_output_max_bytes_.push_back(static_cast<int64_t>(aclmdlGetOutputSizeByIndex(desc, i)));
+    }
+    om_shape_input_bytes_ = static_cast<int64_t>(aclmdlGetInputSizeByIndex(desc, input_num - 1));
+    LOG_MESSAGE(TRITONSERVER_LOG_INFO,
+                (std::string("om gear input bytes: ") + std::to_string(om_shape_input_bytes_)).c_str());
+}
+
+// 为读 OM 描述符准备 ACL 环境，失败直接抛异常
+void ModelState::InitOmAclContext(aclrtContext &context)
+{
+    aclError acl_ret = aclInit(nullptr);
+    if (acl_ret != ACL_SUCCESS) {
+        throw std::runtime_error("aclInit failed for om, ret " + std::to_string(acl_ret));
+    }
+    acl_ret = aclrtSetDevice(0);
+    if (acl_ret != ACL_SUCCESS) {
+        aclFinalize();
+        throw std::runtime_error("aclrtSetDevice failed for om, ret " + std::to_string(acl_ret));
+    }
+    acl_ret = aclrtCreateContext(&context, 0);
+    if (acl_ret != ACL_SUCCESS) {
+        aclFinalize();
+        throw std::runtime_error("aclrtCreateContext failed for om, ret " + std::to_string(acl_ret));
+    }
+    aclrtSetCurrentContext(context);
+}
+
+// OM 是 ATC 编译好的离线模型，输入输出元信息只能从 aclmdlDesc 读到，
+// 而拿 desc 必须先加载模型。这里临时加载一次、读完立即卸载；正式加载在 ModelInstanceState。
+void ModelState::ParseOmInfo()
+{
+    aclrtContext context = nullptr;
+    InitOmAclContext(context);
+
+    uint32_t model_id = 0;
+    aclError acl_ret = aclmdlLoadFromFile(model_file_.c_str(), &model_id);
+    if (acl_ret != ACL_SUCCESS) {
+        aclrtDestroyContext(context);
+        aclFinalize();
+        throw std::runtime_error("load om failed: " + model_file_ + ", ret " + std::to_string(acl_ret));
+    }
+
+    aclmdlDesc *desc = aclmdlCreateDesc();
+    aclmdlGetDesc(desc, model_id);
+
+    // 读完 desc 后统一的失败出口：先释放再抛，避免异常路径泄漏 ACL 资源
+    auto fail = [desc, model_id, context](const std::string &message) {
+        aclmdlDestroyDesc(desc);
+        aclmdlUnload(model_id);
+        aclrtDestroyContext(context);
+        aclFinalize();
+        throw std::runtime_error(message);
+    };
+
+    // 带档位的 OM 会多一个隐藏输入 ascend_mbatch_shape_data（位于输入末尾），
+    // 它不是模型的真实输入，config 里不该出现，也不能为它建 tensor
+    aclmdlBatch batch_info{};
+    const bool has_gear = (aclmdlGetDynamicBatch(desc, &batch_info) == ACL_SUCCESS && batch_info.batchCount > 0);
+    const size_t input_num = aclmdlGetNumInputs(desc);
+    if (input_num == 0) {
+        fail("om model has no input");
+    }
+    const size_t model_input_num = has_gear ? (input_num - 1) : input_num;
+
+    const std::string input_error = ParseOmInputs(desc, has_gear, model_input_num);
+    if (!input_error.empty()) {
+        fail(input_error);
+    }
+    const std::string output_error = ParseOmOutputs(desc);
+    if (!output_error.empty()) {
+        fail(output_error);
+    }
+    ParseOmGearInfo(desc, batch_info, has_gear, input_num, model_input_num, aclmdlGetNumOutputs(desc));
+
+    aclmdlDestroyDesc(desc);
+    aclmdlUnload(model_id);
+    aclrtDestroyContext(context);
+    aclFinalize();
 }
 
 // 确定推理模式
@@ -780,6 +1010,8 @@ ModelState::ModelState(TRITONBACKEND_Model *triton_model) : BackendModel(triton_
     DetermineInferMode();
     if (model_type_ == ModelState::ModelType::ONNX) {
         ParseOnnxInfo();
+    } else if (model_type_ == ModelState::ModelType::OM) {
+        ParseOmInfo();
     }
     SetModelMode();
     ResetStaticMode();
@@ -1147,6 +1379,54 @@ std::string ModelState::PrintModelMode(ModelState::ModelMode mode)
     }
 }
 
+// 把 config 里的 parameters 逐项应用到模型选项上（等待中的取值失败只记录日志，不阻断加载）
+TRITONSERVER_Error *ModelState::ApplyModelParameters()
+{
+    triton::common::TritonJson::Value parameters;
+    ModelConfig().Find("parameters", &parameters);
+    vector<string> member_names;
+    TRITONJSON_STATUSTYPE status = parameters.Members(&member_names);
+    if (status != TRITONJSON_STATUSSUCCESS) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR, "Failed to obtain JSON object member name");
+    }
+    for (size_t i = 0; i < member_names.size(); i++) {
+        LOG_MESSAGE(TRITONSERVER_LOG_INFO, ("Member name: " + member_names[i]).c_str());
+        string tmp_str;
+        TRITONSERVER_Error *error = GetParameterValue(parameters, member_names[i], &tmp_str);
+        LOG_MESSAGE(TRITONSERVER_LOG_INFO, ("Member value: " + tmp_str).c_str());
+        if (error == nullptr) {
+            SetOptions(member_names[i], tmp_str);
+        } else {
+            TRITONSERVER_ErrorDelete(error);
+        }
+    }
+    return nullptr;
+}
+
+// 按 triton 的 auto-complete 开关补全 config。ONNX 与 OM 都能提供 IO 元信息
+// （OM 从 aclmdlDesc 读），TensorFlow 暂不支持。
+TRITONSERVER_Error *ModelState::ApplyAutoCompleteConfig(TRITONBACKEND_Model *triton_model)
+{
+    bool auto_complete_config = false;
+    RETURN_IF_ERROR(TRITONBACKEND_ModelAutoCompleteConfig(triton_model, &auto_complete_config));
+    if (!auto_complete_config) {
+        return nullptr;
+    }
+    if (GetModelType() != ModelState::ModelType::ONNX && GetModelType() != ModelState::ModelType::OM) {
+        return nullptr;
+    }
+    LOG_MESSAGE(TRITONSERVER_LOG_INFO, "start auto complete onnx config");
+    RETURN_IF_ERROR(AutoCompleteConfig());
+    ModelMode modelmode = GetModelNode();
+    if (modelmode != ModelMode::MAX_BATCH && modelmode != ModelMode::MAX_BATCH_HAVE_UNKNOW_DIM &&
+        modelmode != ModelMode::NO_MAX_BATCH_FIRST_NOT_SAME &&
+        modelmode != ModelMode::NO_MAX_BATCH_FIRST_NOT_SAME_EXIST_NEGATIVE) {
+        RETURN_IF_ERROR(PreNegativeOne());
+    }
+    RETURN_IF_ERROR(SetModelConfig());
+    return nullptr;
+}
+
 TRITONSERVER_Error *ModelState::Create(TRITONBACKEND_Model *triton_model, ModelState **state)
 {
     try {
@@ -1156,7 +1436,6 @@ TRITONSERVER_Error *ModelState::Create(TRITONBACKEND_Model *triton_model, ModelS
                              std::string("unexpected nullptr in BackendModelException"));
         RETURN_IF_ERROR(ex.err_);
     } catch (const std::exception &ex) {
-        // 这里可以捕获所有继承自 std::exception 的异常
         RETURN_ERROR_IF_TRUE(true, TRITONSERVER_ERROR_INTERNAL,
                              std::string("Failed to create model state: ") + ex.what());
     } catch (...) {
@@ -1164,49 +1443,8 @@ TRITONSERVER_Error *ModelState::Create(TRITONBACKEND_Model *triton_model, ModelS
                              std::string("Failed to create model state due to unknown non-standard exception."));
     }
     RETURN_IF_ERROR((*state)->CheckModelMode());
-
-    triton::common::TritonJson::Value parameters;
-    (*state)->ModelConfig().Find("parameters", &parameters);
-    vector<string> member_names;
-    TRITONJSON_STATUSTYPE status = parameters.Members(&member_names);
-    if (status != TRITONJSON_STATUSSUCCESS) {
-        LOG_MESSAGE(TRITONSERVER_LOG_ERROR, "Failed to obtain JSON object member name");
-    }
-
-    for (size_t i = 0; i < member_names.size(); i++) {
-        LOG_MESSAGE(TRITONSERVER_LOG_INFO, ("Member name: " + member_names[i]).c_str());
-        string tmp_str;
-        TRITONSERVER_Error *error = GetParameterValue(parameters, member_names[i], &tmp_str);
-        LOG_MESSAGE(TRITONSERVER_LOG_INFO, ("Member value: " + tmp_str).c_str());
-        if (error == nullptr) {
-            (*state)->SetOptions(member_names[i], tmp_str);
-        } else {
-            TRITONSERVER_ErrorDelete(error);
-        }
-    }
-
-    // 提前将模型的配置的输出维度配置好
-    // 1. MAX_BATCH [512] 按照模型解析出来的记录
-    // 2. MAX_BATCH_HAVE_UNKNOW_DIM [-1] 需要建立映射 map<pair<int, int>, structmapoutput>
-    // 3. NO_MAX_BATCH_FIRST_SAME_NOT_NEGATIVE_ONE 静态图 按照模型解析出来的记录
-    // 4. NO_MAX_BATCH_FIRST_SAME_NOT_NEGATIVE_ONE_HAVE_UNKNOW_DIM  需要建立映射 map<pair<int, int>, structmapoutput>
-    // 5. NO_MAX_BATCH_FIRST_SAME_NEGATIVE_ONE, 按照模型解析出来的记录
-    // 6. NO_MAX_BATCH_FIRST_SAME_NEGATIVE_ONE_HAVE_UNKNOW_DIM 需要建立映射 map<pair<int, int>, structmapoutput>
-    bool auto_complete_config = false;
-    RETURN_IF_ERROR(TRITONBACKEND_ModelAutoCompleteConfig(triton_model, &auto_complete_config));
-    if (auto_complete_config) {
-        if ((*state)->GetModelType() == ModelState::ModelType::ONNX) {
-            LOG_MESSAGE(TRITONSERVER_LOG_INFO, "start auto complete onnx config");
-            RETURN_IF_ERROR((*state)->AutoCompleteConfig());
-            ModelMode modelmode = (*state)->GetModelNode();
-            if (modelmode != ModelMode::MAX_BATCH && modelmode != ModelMode::MAX_BATCH_HAVE_UNKNOW_DIM &&
-                modelmode != ModelMode::NO_MAX_BATCH_FIRST_NOT_SAME &&
-                modelmode != ModelMode::NO_MAX_BATCH_FIRST_NOT_SAME_EXIST_NEGATIVE) {
-                RETURN_IF_ERROR((*state)->PreNegativeOne());
-            }
-            RETURN_IF_ERROR((*state)->SetModelConfig());
-        }
-    }
+    RETURN_IF_ERROR((*state)->ApplyModelParameters());
+    RETURN_IF_ERROR((*state)->ApplyAutoCompleteConfig(triton_model));
     (*state)->CheckDynamicBatch();
     (*state)->PrintModelConfig();
     (*state)->PrintGeOptions();

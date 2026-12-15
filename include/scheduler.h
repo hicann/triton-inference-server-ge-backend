@@ -41,6 +41,8 @@ public:
         int task_count;  // 历史执行任务数量
         // 本实例最近一次 GE 执行结束（stream 同步完成）的时间戳，供统计上报使用
         uint64_t compute_end_ns = 0;
+        // OM 离线模型句柄：非 0 表示本实例走 ACL mdl 执行路径（而非 ge::Session）
+        uint32_t om_model_id = 0;
 
         Instance(int idx, aclrtContext ctx, aclrtStream stre, ge::Session *sess, int gid)
             : index(idx),
@@ -85,7 +87,8 @@ public:
     void PrintInstances();
 
     // 添加 instance
-    void AddInstance(int index, aclrtContext context, aclrtStream stream, ge::Session *session, int group_id);
+    void AddInstance(int index, aclrtContext context, aclrtStream stream, ge::Session *session, int group_id,
+                     uint32_t om_model_id = 0);
 
     // 设置 instance 状态
     void SetInstanceStatus(const std::vector<Instance *> &instance, Status status);

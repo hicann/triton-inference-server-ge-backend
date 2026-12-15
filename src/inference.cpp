@@ -550,11 +550,59 @@ void Inference::FreeHostResourcesV2(std::vector<void *> &outhost_buffer_)
 }
 
 // 构建输入张量
+// 决定从配置的哪一维开始拼形状：批处理模型要跳过 config 里的 0 轴，非批处理模型保留全部维
+int Inference::ResolveInputDimsStart() const
+{
+    ModelState::ModelMode modelmode = model_state_->GetModelNode();
+    if (modelmode == ModelState::ModelMode::NO_MAX_BATCH_FIRST_SAME_NOT_NEGATIVE_ONE ||
+        modelmode == ModelState::ModelMode::NO_MAX_BATCH_FIRST_SAME_NOT_NEGATIVE_ONE_HAVE_UNKNOW_DIM ||
+        modelmode == ModelState::ModelMode::NO_MAX_BATCH_FIRST_NOT_SAME ||
+        modelmode == ModelState::ModelMode::NO_MAX_BATCH_FIRST_NOT_SAME_EXIST_NEGATIVE) {
+        return 0;
+    }
+    // 批处理且配了 preferred_batch_sizes 时，输入维度按配置文件走
+    const std::vector<int64_t> &prefer_batch = model_state_->GetDynamicmode().preferred_batch_sizes;
+    if (!prefer_batch.empty() && modelmode == ModelState::ModelMode::MAX_BATCH) {
+        return 0;
+    }
+    return 1;
+}
+
+// 给输入张量准备 device buffer：带档位的 OM 与 one-batch 循环需要独立 buffer，其余复用合并缓冲
+int Inference::AllocateInputDevBuffer(size_t input_index, int exec_batch, bool om_gear, int cycle_count,
+                                      int instance_offset, std::vector<void *> &indev_buffer_,
+                                      std::vector<int> &indev_line_size_, std::vector<void *> &oneBtachDev,
+                                      void *&dev_buffer)
+{
+    if (!om_gear && !(exec_batch == 1 && cycle_count > 1)) {
+        dev_buffer = (void *)((BYTE_PTR)indev_buffer_[input_index] + instance_offset * indev_line_size_[input_index]);
+        return RET_OK;
+    }
+
+    // 带档位时 ACL 按最大档看待这块 buffer（BindOmGearDataset 上报的也是最大档字节数），
+    // 分配必须跟上，否则 batch 小于最大档时会越界。数据仍然只填 exec_batch 份。
+    int64_t alloc_batch = exec_batch;
+    if (om_gear) {
+        const uint64_t max_gear = model_state_->GetOmMaxBatchGear();
+        if (max_gear > static_cast<uint64_t>(exec_batch)) {
+            alloc_batch = static_cast<int64_t>(max_gear);
+        }
+    }
+    const int64_t buffer_size = alloc_batch * indev_line_size_[input_index];
+    aclError acl_ret = aclrtMalloc(&dev_buffer, static_cast<size_t>(buffer_size), ACL_MEM_MALLOC_NORMAL_ONLY);
+    if (acl_ret != ACL_ERROR_NONE) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    (std::string("malloc dev buffer failed, ret is:") + std::to_string(acl_ret)).c_str());
+        return RET_ERR;
+    }
+    oneBtachDev.push_back(dev_buffer);
+    return RET_OK;
+}
+
 int Inference::BuildInputTensorV2(size_t input_index, int exec_batch, std::vector<void *> &indev_buffer_,
                                   gert::Tensor &tensor, int cycle_count, int instance_offset,
                                   std::vector<int> &indev_line_size_, std::vector<void *> &oneBtachDev)
 {
-    // TODO 如果循环次数是1 直接使用偏移的数据地址 如果循环次数是exec_batch 重新申请一块内存 再添加一次复制操作 dev->dev
     std::initializer_list<int64_t> origin_shape_list;
     std::initializer_list<int64_t> storage_shape_list;
     gert::StorageShape input_shape(origin_shape_list, storage_shape_list);
@@ -567,62 +615,36 @@ int Inference::BuildInputTensorV2(size_t input_index, int exec_batch, std::vecto
         origin_shape.AppendDim(exec_batch);
         storage_shape.AppendDim(exec_batch);
     }
-    vector<int64_t> dims_in;
-    int index = 1;
-    ModelState::ModelMode modelmode = model_state_->GetModelNode();
-    if (modelmode == ModelState::ModelMode::NO_MAX_BATCH_FIRST_SAME_NOT_NEGATIVE_ONE ||
-        modelmode == ModelState::ModelMode::NO_MAX_BATCH_FIRST_SAME_NOT_NEGATIVE_ONE_HAVE_UNKNOW_DIM ||
-        modelmode == ModelState::ModelMode::NO_MAX_BATCH_FIRST_NOT_SAME ||
-        modelmode == ModelState::ModelMode::NO_MAX_BATCH_FIRST_NOT_SAME_EXIST_NEGATIVE) {
-        index = 0;
-    }
-    if (model_state_->GetModelNode() == ModelState::ModelMode::MAX_BATCH && model_state_->GetInToOutMap().size() == 0) {
-        index = 1;
-    }
-    vector<int64_t> &preferBatch = model_state_->GetDynamicmode().preferred_batch_sizes;
-    if (preferBatch.size() > 0 &&
-        (model_state_->GetModelNode() ==
-         ModelState::ModelMode::MAX_BATCH)) {  // 批处理情况下 输入维度从配置文件设置 非批处理 从实际接受张量维度设置
-        index = 0;
-    }
-    for (size_t i = index; i < input_tensor_info_[input_index].tensor_dims_.size(); i++) {
-        dims_in.push_back(input_tensor_info_[input_index].tensor_dims_[i]);
-    }
-    for (size_t i = 0; i < dims_in.size(); i++) {
+    const std::vector<int64_t> &config_dims = input_tensor_info_[input_index].tensor_dims_;
+    for (size_t i = static_cast<size_t>(ResolveInputDimsStart()); i < config_dims.size(); i++) {
         LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE,
-                    (std::string("input append dim is ") + std::to_string(dims_in[i])).c_str());
-        origin_shape.AppendDim(dims_in[i]);
-        storage_shape.AppendDim(dims_in[i]);
+                    (std::string("input append dim is ") + std::to_string(config_dims[i])).c_str());
+        origin_shape.AppendDim(config_dims[i]);
+        storage_shape.AppendDim(config_dims[i]);
     }
 
-    ge::DataType input_dtype = TransToGeData(model_state_->GetInputClientTensors()[input_index].dtype_);
+    const size_t client_dtype = model_state_->GetInputClientTensors()[input_index].dtype_;
+    ge::DataType input_dtype = TransToGeData(client_dtype);
     if (input_dtype == ge::DT_MAX) {
-        LOG_MESSAGE(TRITONSERVER_LOG_ERROR, (std::string("TransToGeData failed, ret is:") +
-                                             std::to_string(model_state_->GetInputClientTensors()[input_index].dtype_))
-                                                .c_str());
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    (std::string("TransToGeData failed, ret is:") + std::to_string(client_dtype)).c_str());
         return RET_ERR;
     }
-
     LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE,
                 (std::string("set input_dtype is ") + std::to_string(static_cast<int>(input_dtype))).c_str());
 
-    gert::StorageFormat input_format(ge::FORMAT_ND, ge::FORMAT_ND, {});
-    void *dev_buffer;
-    if (exec_batch == 1 && cycle_count > 1) {  // 走one batch分支
-        aclError acl_ret;
-        int buffer_size = exec_batch * indev_line_size_[input_index];
-        acl_ret = aclrtMalloc(&dev_buffer, buffer_size, ACL_MEM_MALLOC_NORMAL_ONLY);
-        if (acl_ret != ACL_ERROR_NONE) {
-            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
-                        (std::string("malloc dev buffer failed, ret is:") + std::to_string(acl_ret)).c_str());
-            return RET_ERR;
-        }
-        oneBtachDev.push_back(dev_buffer);
-    } else {
-        dev_buffer = (void *)((BYTE_PTR)indev_buffer_[input_index] + instance_offset * indev_line_size_[input_index]);
+    // 带动态档位的 OM 必须用独立 buffer：设档位会覆写 buffer 头部，若直接指向 indev_buffer_
+    // 就会把唯一一份输入数据改掉。独立 buffer 可以在设完档位后再从 indev_buffer_ 拷数据。
+    const bool om_gear = (model_state_->GetModelType() == ModelState::ModelType::OM &&
+                          model_state_->HasOmDynamicGear());
+    void *dev_buffer = nullptr;
+    if (AllocateInputDevBuffer(input_index, exec_batch, om_gear, cycle_count, instance_offset, indev_buffer_,
+                               indev_line_size_, oneBtachDev, dev_buffer) != RET_OK) {
+        return RET_ERR;
     }
-    tensor = {input_shape, input_format, gert::kOnDeviceHbm, input_dtype, dev_buffer};
 
+    gert::StorageFormat input_format(ge::FORMAT_ND, ge::FORMAT_ND, {});
+    tensor = {input_shape, input_format, gert::kOnDeviceHbm, input_dtype, dev_buffer};
     return RET_OK;
 }
 
@@ -666,10 +688,157 @@ int Inference::CopyOneBatchInputsV2(std::vector<void *> &indev_buffer_, std::vec
     return RET_OK;
 }
 
-// 执行一次图并等待流同步
+// OM 离线模型执行：把 gert::Tensor 的 device 地址包成 ACL dataset 交给 aclmdlExecuteAsync。
+// 与 GE 路径的区别只在校验/执行入口，输入输出内存布局完全一致（都是 device 上的连续缓冲）。
+// 建 dataset 并把 batch 档位设进去。此时输入 buffer 还是空的：调用方必须在
+// 这里成功之后再往 buffer 填数据，否则 aclmdlSetDynamicBatchSize 会把刚拷进去的
+// 头部数据覆写掉（实测前 8 字节被清零）。
+// 把输入输出张量的 device 地址包成 ACL dataset
+void Inference::BuildOmIoDatasets(OmGearDataset &dataset, std::vector<gert::Tensor> &inputs,
+                                  std::vector<gert::Tensor> &outputs)
+{
+    for (size_t i = 0; i < inputs.size(); i++) {
+        // 带档位时 buffer 是按最大档分配的，dataBuffer 也要报最大档的字节数
+        int64_t bytes = model_state_->GetOmInputMaxBytes(i);
+        if (bytes <= 0) {
+            bytes = static_cast<int64_t>(inputs[i].GetSize());
+        }
+        aclDataBuffer *buffer = aclCreateDataBuffer(inputs[i].GetAddr(), bytes);
+        aclmdlAddDatasetBuffer(dataset.in_dataset, buffer);
+        dataset.buffers.push_back(buffer);
+    }
+    for (size_t j = 0; j < outputs.size(); j++) {
+        int64_t bytes = model_state_->GetOmOutputMaxBytes(j);
+        if (bytes <= 0) {
+            bytes = static_cast<int64_t>(outputs[j].GetSize());
+        }
+        aclDataBuffer *buffer = aclCreateDataBuffer(outputs[j].GetAddr(), bytes);
+        aclmdlAddDatasetBuffer(dataset.out_dataset, buffer);
+        dataset.buffers.push_back(buffer);
+    }
+}
+
+// 补上档位输入并设置本次执行的 batch。必须在拷入数据之前调用：
+// aclmdlSetDynamicBatchSize 会覆写输入 buffer 的头部。
+int Inference::SetOmGearInput(Scheduler::Instance *instance, int exec_batch, OmGearDataset &dataset)
+{
+    const int64_t gear_bytes = model_state_->GetOmShapeInputBytes();
+    if (gear_bytes > 0) {
+        aclError malloc_ret = aclrtMalloc(&dataset.gear_dev, gear_bytes, ACL_MEM_MALLOC_NORMAL_ONLY);
+        if (malloc_ret != ACL_SUCCESS) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                        (std::string("malloc om gear buffer failed, ret is: ") +
+                         std::to_string(static_cast<int>(malloc_ret)))
+                            .c_str());
+            return RET_ERR;
+        }
+        // 档位输入要求是有效值：先清零，再由 aclmdlSetDynamicBatchSize 填入选定档位
+        aclrtMemset(dataset.gear_dev, gear_bytes, 0, gear_bytes);
+        dataset.gear_buf = aclCreateDataBuffer(dataset.gear_dev, gear_bytes);
+        aclmdlAddDatasetBuffer(dataset.in_dataset, dataset.gear_buf);
+    }
+
+    aclError gear_ret = aclmdlSetDynamicBatchSize(instance->om_model_id, dataset.in_dataset,
+                                                  model_state_->GetOmGearInputIndex(),
+                                                  static_cast<uint64_t>(exec_batch));
+    if (gear_ret == ACL_SUCCESS) {
+        return RET_OK;
+    }
+    std::string gears;
+    for (const auto gear : model_state_->GetOmBatchGears()) {
+        gears += std::to_string(gear) + " ";
+    }
+    LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                (std::string("aclmdlSetDynamicBatchSize failed for batch ") + std::to_string(exec_batch) + ", ret " +
+                 std::to_string(gear_ret) + "; the om only accepts batches: " + gears)
+                    .c_str());
+    return RET_ERR;
+}
+
+// 建 dataset 并把 batch 档位设进去。此时输入 buffer 还是空的：调用方必须在
+// 这里成功之后再往 buffer 填数据，否则 aclmdlSetDynamicBatchSize 会把刚拷进去的
+// 头部数据覆写掉（实测前 8 字节被清零）。
+int Inference::BindOmGearDataset(Scheduler::Instance *instance, std::vector<gert::Tensor> &inputs,
+                                 std::vector<gert::Tensor> &outputs, int exec_batch, OmGearDataset &dataset)
+{
+    dataset.in_dataset = aclmdlCreateDataset();
+    dataset.out_dataset = aclmdlCreateDataset();
+    BuildOmIoDatasets(dataset, inputs, outputs);
+
+    // 静态 OM（无档位）到这里就够了，dataset 建好即可直接执行
+    if (!model_state_->HasOmDynamicGear()) {
+        return RET_OK;
+    }
+    return SetOmGearInput(instance, exec_batch, dataset);
+}
+
+int Inference::ExecuteOmDataset(Scheduler::Instance *instance, OmGearDataset &dataset)
+{
+    aclError acl_ret =
+        aclmdlExecuteAsync(instance->om_model_id, dataset.in_dataset, dataset.out_dataset, instance->stream);
+    if (acl_ret == ACL_SUCCESS) {
+        acl_ret = aclrtSynchronizeStream(instance->stream);
+    }
+    if (acl_ret != ACL_SUCCESS) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    (std::string("aclmdlExecuteAsync failed, ret code is ") + std::to_string(acl_ret)).c_str());
+        return RET_ERR;
+    }
+    SET_TIMESTAMP(instance->compute_end_ns);
+    return RET_OK;
+}
+
+void Inference::ReleaseOmGearDataset(OmGearDataset &dataset)
+{
+    if (dataset.gear_buf != nullptr) {
+        aclDestroyDataBuffer(dataset.gear_buf);
+        dataset.gear_buf = nullptr;
+    }
+    if (dataset.gear_dev != nullptr) {
+        aclrtFree(dataset.gear_dev);
+        dataset.gear_dev = nullptr;
+    }
+    for (auto *buffer : dataset.buffers) {
+        aclDestroyDataBuffer(buffer);
+    }
+    dataset.buffers.clear();
+    if (dataset.in_dataset != nullptr) {
+        aclmdlDestroyDataset(dataset.in_dataset);
+        dataset.in_dataset = nullptr;
+    }
+    if (dataset.out_dataset != nullptr) {
+        aclmdlDestroyDataset(dataset.out_dataset);
+        dataset.out_dataset = nullptr;
+    }
+}
+
+// 静态 OM（不带档位）的执行入口：建 dataset、执行、清理一气做完。
+// 带档位的 OM 不走这里，由 ExecuteInferenceCycleV2 走 Bind/Copy/Execute/Release 四步。
+int Inference::ExecuteOmGraphAndSync(Scheduler::Instance *instance, std::vector<gert::Tensor> &inputs,
+                                     std::vector<gert::Tensor> &outputs)
+{
+    if (model_state_->HasOmDynamicGear()) {
+        LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                    "dynamic gear om must be executed through BindOmGearDataset, not this path");
+        return RET_ERR;
+    }
+
+    OmGearDataset dataset;
+    int ret = BindOmGearDataset(instance, inputs, outputs, 1, dataset);
+    if (ret == RET_OK) {
+        ret = ExecuteOmDataset(instance, dataset);
+    }
+    ReleaseOmGearDataset(dataset);
+    return ret;
+}
+
 int Inference::ExecuteGraphAndSyncV2(Scheduler::Instance *instance, std::vector<gert::Tensor> &inputs,
                                      std::vector<gert::Tensor> &outputs)
 {
+    // OM 走 ACL mdl 路径；其余走 GE Session
+    if (instance->om_model_id != 0) {
+        return ExecuteOmGraphAndSync(instance, inputs, outputs);
+    }
     LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE, "start infer!: ");
     ge::Status ret = instance->session->ExecuteGraphWithStreamAsync(instance->index, instance->stream, inputs, outputs);
     if (ret != RET_OK) {
@@ -879,13 +1048,33 @@ int Inference::ExecuteInferenceCycleV2(Scheduler::Instance *instance, std::vecto
 {
     for (int k = 0; k < cycle_count; k++) {
         int offset = instance_offset[instance_index] + k;
-        // one batch 循环 cycle_count 次，从 dev 侧复制数据到 dev 侧
-        if (cycle_count > 1 && exec_batch == 1 &&
-            CopyOneBatchInputsV2(indev_buffer_, indev_line_size_, inputs, exec_batch, offset) != RET_OK) {
-            return RET_ERR;
-        }
-        if (ExecuteGraphAndSyncV2(instance, inputs, outputs) != RET_OK) {
-            return RET_ERR;
+
+        // 带档位的 OM：先绑定 dataset 并设好档位（此时输入 buffer 还是空的），
+        // 再从完好的 indev_buffer_ 把数据拷进来，然后再执行。
+        // 顺序反过来会让 aclmdlSetDynamicBatchSize 抹掉刚拷进去的数据。
+        if (instance->om_model_id != 0 && model_state_->HasOmDynamicGear()) {
+            OmGearDataset dataset;
+            if (BindOmGearDataset(instance, inputs, outputs, exec_batch, dataset) != RET_OK) {
+                ReleaseOmGearDataset(dataset);
+                return RET_ERR;
+            }
+            int copy_ret = CopyOneBatchInputsV2(indev_buffer_, indev_line_size_, inputs, exec_batch, offset);
+            if (copy_ret == RET_OK) {
+                copy_ret = ExecuteOmDataset(instance, dataset);
+            }
+            ReleaseOmGearDataset(dataset);
+            if (copy_ret != RET_OK) {
+                return RET_ERR;
+            }
+        } else {
+            // one batch 循环 cycle_count 次，从 dev 侧复制数据到 dev 侧
+            if (cycle_count > 1 && exec_batch == 1 &&
+                CopyOneBatchInputsV2(indev_buffer_, indev_line_size_, inputs, exec_batch, offset) != RET_OK) {
+                return RET_ERR;
+            }
+            if (ExecuteGraphAndSyncV2(instance, inputs, outputs) != RET_OK) {
+                return RET_ERR;
+            }
         }
         if (CopyOutputsToHostV2(outhost_buffer_, outhost_line_size_, outputs, exec_batch, offset) != RET_OK) {
             return RET_ERR;
@@ -908,7 +1097,15 @@ int Inference::PrepareOutputTensors(std::vector<int64_t> &outhost_line_size_, in
             continue;
         }
         int64_t total_out_size = 0;
-        if (!CheckedMultiplyOutputSize(outhost_line_size_[j], exec_batch, total_out_size)) {
+        // 带档位的 OM：ACL 要求 buffer 按最大档准备，实际只回拷 exec_batch 那么多
+        int64_t alloc_batch = exec_batch;
+        if (model_state_->GetModelType() == ModelState::ModelType::OM && model_state_->HasOmDynamicGear()) {
+            const uint64_t max_gear = model_state_->GetOmMaxBatchGear();
+            if (max_gear > static_cast<uint64_t>(exec_batch)) {
+                alloc_batch = static_cast<int64_t>(max_gear);
+            }
+        }
+        if (!CheckedMultiplyOutputSize(outhost_line_size_[j], static_cast<int>(alloc_batch), total_out_size)) {
             LOG_MESSAGE(TRITONSERVER_LOG_ERROR, "output allocation size exceeds int64 range");
             return RET_ERR;
         }

@@ -163,12 +163,39 @@ public:
                              std::vector<gert::Tensor> &inputs, int exec_batch, int offset);
     int ExecuteGraphAndSyncV2(Scheduler::Instance *instance, std::vector<gert::Tensor> &inputs,
                               std::vector<gert::Tensor> &outputs);
+    // OM 离线模型执行（ACL mdl 路径）
+    int ExecuteOmGraphAndSync(Scheduler::Instance *instance, std::vector<gert::Tensor> &inputs,
+                              std::vector<gert::Tensor> &outputs);
+
+    // 带动态档位的 OM：aclmdlSetDynamicBatchSize 会覆写输入 buffer 头部，
+    // 所以必须先建 dataset 并设档位、再往 buffer 填数据。这三个接口把该流程拆开，
+    // 由 ExecuteInferenceCycleV2 按"绑定档位 → 拷数据 → 执行 → 释放"的顺序调用。
+    struct OmGearDataset {
+        aclmdlDataset *in_dataset = nullptr;
+        aclmdlDataset *out_dataset = nullptr;
+        std::vector<aclDataBuffer *> buffers;
+        void *gear_dev = nullptr;
+        aclDataBuffer *gear_buf = nullptr;
+    };
+    int BindOmGearDataset(Scheduler::Instance *instance, std::vector<gert::Tensor> &inputs,
+                          std::vector<gert::Tensor> &outputs, int exec_batch, OmGearDataset &dataset);
+    // BindOmGearDataset 的分解步骤
+    void BuildOmIoDatasets(OmGearDataset &dataset, std::vector<gert::Tensor> &inputs,
+                           std::vector<gert::Tensor> &outputs);
+    int SetOmGearInput(Scheduler::Instance *instance, int exec_batch, OmGearDataset &dataset);
+    int ExecuteOmDataset(Scheduler::Instance *instance, OmGearDataset &dataset);
+    void ReleaseOmGearDataset(OmGearDataset &dataset);
     int CopyOutputsToHostV2(std::vector<void *> &outhost_buffer_, std::vector<int64_t> &outhost_line_size_,
                             std::vector<gert::Tensor> &outputs, int exec_batch, int offset);
 
     int BuildInputTensorV2(size_t input_index, int exec_batch, std::vector<void *> &indev_buffer_, gert::Tensor &tensor,
                            int cycle_count, int instance_offset, std::vector<int> &indev_line_size_,
                            std::vector<void *> &oneBtachDev);
+    // BuildInputTensorV2 的分解步骤
+    int ResolveInputDimsStart() const;
+    int AllocateInputDevBuffer(size_t input_index, int exec_batch, bool om_gear, int cycle_count, int instance_offset,
+                               std::vector<void *> &indev_buffer_, std::vector<int> &indev_line_size_,
+                               std::vector<void *> &oneBtachDev, void *&dev_buffer);
     int PrepareInputTensorsV2(std::vector<int> &indev_line_size_, int exec_batch, int instance_index,
                               int instance_offset, std::vector<void *> &indev_buffer_,
                               std::vector<gert::Tensor> &inputs, int cycle_count,

@@ -81,6 +81,47 @@ public:
         return model_type_;
     }
 
+    // OM 动态 batch 档位（升序）；非 OM 或静态 OM 时为空
+    const std::vector<uint64_t> &GetOmBatchGears() const
+    {
+        return om_batch_gears_;
+    }
+
+    bool HasOmDynamicGear() const
+    {
+        return om_has_dynamic_gear_;
+    }
+
+    // 最大档位（无档位时为 0）
+    uint64_t GetOmMaxBatchGear() const
+    {
+        return om_max_batch_gear_;
+    }
+
+    // 某个输出在最大档下的字节数；无档位时返回 0（由调用方按实际 batch 计算）
+    int64_t GetOmOutputMaxBytes(size_t index) const
+    {
+        return index < om_output_max_bytes_.size() ? om_output_max_bytes_[index] : 0;
+    }
+
+    // 第 index 个模型输入在最大档下的字节数
+    int64_t GetOmInputMaxBytes(size_t index) const
+    {
+        return index < om_input_max_bytes_.size() ? om_input_max_bytes_[index] : 0;
+    }
+
+    // 档位模型隐藏输入的字节数（ascend_mbatch_shape_data），0 表示没有
+    int64_t GetOmShapeInputBytes() const
+    {
+        return om_shape_input_bytes_;
+    }
+
+    // batch 维所在的输入索引（aclmdlSetDynamicBatchSize 用）；未设置时为 SIZE_MAX，getter 兜底返回 0
+    size_t GetOmGearInputIndex() const
+    {
+        return om_gear_input_index_ == static_cast<size_t>(-1) ? 0 : om_gear_input_index_;
+    }
+
     struct OnnxTensorInfo {
         std::string name_;
         size_t dtype_;
@@ -276,6 +317,29 @@ private:
     DynamicBatching dynamic_batching_;
 
     void ParseOnnxInfo();
+    // OM 离线模型的 IO 元信息：临时加载一次从 aclmdlDesc 读出，随后卸载
+    void ParseOmInfo();
+    // ParseOmInfo 的分解步骤（单函数 nbnc 行数限制）
+    void InitOmAclContext(aclrtContext &context);
+    std::string ParseOmInputs(aclmdlDesc *desc, bool has_gear, size_t model_input_num);
+    std::string ParseOmOutputs(aclmdlDesc *desc);
+    std::string CheckOmInputDims(aclmdlDesc *desc, size_t index, const aclmdlIODims &dims, bool has_gear);
+    void ParseOmGearInfo(aclmdlDesc *desc, const aclmdlBatch &batch_info, bool has_gear, size_t input_num,
+                         size_t model_input_num, size_t output_num);
+    void LogOmIo(aclmdlDesc *desc, size_t index, const aclmdlIODims &dims, bool is_input);
+    // 动态 batch 档位（OM 才有；ONNX 走 GE 编译期档位，这里为空）
+    std::vector<uint64_t> om_batch_gears_;
+    // OM 是否带动态档位：带档位时输入 dims 里的 -1 表示"按档位决定"
+    bool om_has_dynamic_gear_ = false;
+    // 带档位时 ACL 要求按最大档准备 buffer：这两个是 aclmdlDesc 报的最大字节数
+    std::vector<int64_t> om_input_max_bytes_;
+    std::vector<int64_t> om_output_max_bytes_;
+    // 档位模型的隐藏输入 ascend_mbatch_shape_data 的字节数（0 表示没有）
+    int64_t om_shape_input_bytes_ = 0;
+    // 最大档位；无档位时为 0
+    uint64_t om_max_batch_gear_ = 0;
+    // batch 维位于哪个输入（aclmdlSetDynamicBatchSize 的 index 参数）；SIZE_MAX 表示尚未定位
+    size_t om_gear_input_index_ = static_cast<size_t>(-1);
     TRITONSERVER_Error *CheckConfigIO();
     TRITONSERVER_Error *AutoCompleteConfig();
     TRITONSERVER_Error *AutoCompleteIO(const char *key, const std::vector<OnnxTensorInfo> &io_infos);
@@ -307,6 +371,9 @@ private:
     void GetnegativeOne(size_t index, std::vector<int64_t> &dims_);
     bool ContainNegativeOneFromTensor(size_t index = 1);
     TRITONSERVER_Error *CheckModelMode();
+    // Create 的分解步骤
+    TRITONSERVER_Error *ApplyModelParameters();
+    TRITONSERVER_Error *ApplyAutoCompleteConfig(TRITONBACKEND_Model *triton_model);
     TRITONSERVER_Error *InputdimToOutputdimMap(ModelState **state);
     std::vector<std::string> GetOnnxSymbolicDimension(const Ort::TypeInfo &type_info);
     void AddDimName();

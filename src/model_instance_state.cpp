@@ -183,6 +183,32 @@ int ModelInstanceState::InitGraphSession(int dev_id, int graph_id, aclrtContext 
     LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE,
                 (std::string("graph_id: ") + std::to_string(graph_id) + std::string("start init")).c_str());
 
+    // OM：离线模型已经编译好，直接加载，不建图、不编译
+    if (model_state_->GetModelType() == ModelState::ModelType::OM) {
+        uint32_t om_model_id = 0;
+        aclError load_ret = aclmdlLoadFromFile(model_state_->GetModelPath().c_str(), &om_model_id);
+        if (load_ret != ACL_SUCCESS) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                        (std::string("aclmdlLoadFromFile failed, ret is: ") + std::to_string(load_ret)).c_str());
+            return RET_ERR;
+        }
+        aclRet = aclrtCreateStream(&stream_);
+        if (aclRet != ACL_SUCCESS) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                        (std::string("aclrtCreateStream failed, ret is: ") + std::to_string(aclRet)).c_str());
+            aclmdlUnload(om_model_id);
+            return RET_ERR;
+        }
+        model_state_->GetScheduler()->AddInstance(graph_id, context, stream_, session_, dev_id, om_model_id);
+        // 记下来，析构时释放；否则模型重载会累积泄漏
+        om_model_ids_.push_back(om_model_id);
+        LOG_MESSAGE(TRITONSERVER_LOG_INFO,
+                    (std::string("om model loaded, graph_id: ") + std::to_string(graph_id) + " model_id " +
+                     std::to_string(om_model_id))
+                        .c_str());
+        return RET_OK;
+    }
+
     ge::Graph graph1;
     std::map<ge::AscendString, ge::AscendString> parser_options;
 
@@ -591,6 +617,18 @@ ModelInstanceState::~ModelInstanceState()
         delete inference_;
         inference_ = nullptr;
     }
+    // 释放本实例加载的 OM 离线模型。放在实例析构里做，而不是等 Scheduler 析构：
+    // 那时 ACL context 可能已经销毁，aclmdlUnload 会失败并留残资源
+    for (const auto model_id : om_model_ids_) {
+        aclError unload_ret = aclmdlUnload(model_id);
+        if (unload_ret != ACL_SUCCESS) {
+            LOG_MESSAGE(TRITONSERVER_LOG_ERROR,
+                        (std::string("aclmdlUnload failed for model_id ") + std::to_string(model_id) + ", ret is: " +
+                         std::to_string(unload_ret))
+                            .c_str());
+        }
+    }
+    om_model_ids_.clear();
 }
 
 int ModelInstanceState::ProcessRequests(TRITONBACKEND_Request **requests, const uint32_t request_count)

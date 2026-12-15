@@ -25,12 +25,15 @@ void Scheduler::PrintInstances()
 }
 
 // 添加 instance
-void Scheduler::AddInstance(int index, aclrtContext context, aclrtStream stream, ge::Session *session, int group_id)
+void Scheduler::AddInstance(int index, aclrtContext context, aclrtStream stream, ge::Session *session, int group_id,
+                            uint32_t om_model_id)
 {
     std::lock_guard<std::mutex> lock(mutex);
     // 更新组映射
     group_instances[group_id].push_back(instances.size());
     instances.emplace_back(index, context, stream, session, group_id);
+    // OM 离线模型句柄：非 0 时该实例走 ACL mdl 执行路径
+    instances.back().om_model_id = om_model_id;
 }
 
 // 计算每个组的当前负载

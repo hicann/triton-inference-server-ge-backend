@@ -102,6 +102,9 @@ private:
     std::exception_ptr init_exception_{nullptr};
     std::mutex exception_mutex_;
     Inference *inference_ = nullptr;
+    // 本实例加载的 OM 离线模型句柄：析构时必须逐个 aclmdlUnload，
+    // 否则模型版本切换或反复 load/unload 会持续泄漏 device 内存
+    std::vector<uint32_t> om_model_ids_;
 };
 }
 

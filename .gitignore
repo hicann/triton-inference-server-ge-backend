@@ -2,3 +2,4 @@
 # 本地验证用，不上传仓库
 tests/unit/
 tests/integration/
+docs/om_support_analysis.md
