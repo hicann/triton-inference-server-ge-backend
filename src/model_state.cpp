@@ -1659,13 +1659,17 @@ TRITONSERVER_Error *ModelState::PreNegativeOne()
     for (size_t i = 0; i < input_count_; ++i) {
         if (input_client_tensor_[i].dims_[0] == -1) {
             input_client_tensor_[i].dims_.erase(input_client_tensor_[i].dims_.begin());
-            input_client_tensor_[i].dim_name_.erase(input_client_tensor_[i].dim_name_.begin());
+            if (!input_client_tensor_[i].dim_name_.empty()) {
+                input_client_tensor_[i].dim_name_.erase(input_client_tensor_[i].dim_name_.begin());
+            }
         }
     }
     for (size_t i = 0; i < output_count_; ++i) {
         if (output_client_tensor_[i].dims_[0] == -1) {
             output_client_tensor_[i].dims_.erase(output_client_tensor_[i].dims_.begin());
-            output_client_tensor_[i].dim_name_.erase(output_client_tensor_[i].dim_name_.begin());
+            if (!output_client_tensor_[i].dim_name_.empty()) {
+                output_client_tensor_[i].dim_name_.erase(output_client_tensor_[i].dim_name_.begin());
+            }
         }
     }
 
@@ -1779,6 +1783,7 @@ TRITONSERVER_Error *ModelState::AutoCompleteConfig()
         }
     }
 
+    AddDimName();
     LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE, "after input and output config:");
     for (const auto &tensor : input_client_tensor_) {
         PrintVector(tensor.dims_, tensor.name_, tensor.dim_name_);
