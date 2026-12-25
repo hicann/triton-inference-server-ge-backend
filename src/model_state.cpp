@@ -1274,14 +1274,14 @@ TRITONSERVER_Error *ModelState::CreateInputdimToOutputdim()
         if (temp == "") {
             // 没有符号名的 -1 维无法用表达式推导，保留到执行后从 GE 的输出形状里取
             LOG_MESSAGE(TRITONSERVER_LOG_INFO,
-                        (std::string("Tensor ") + to_string(p1.first) + ": " + output_client_tensor_[i].name_ +
+                        (std::string("Tensor ") + to_string(p1.first) + ": " + output_client_tensor_[p1.first].name_ +
                          " dimension " + to_string(p1.second) + " key is empty, shape will be resolved after execution")
                             .c_str());
             continue;
         }
         if (output_client_tensor_[p1.first].dims_[p1.second] != -1) {
             LOG_MESSAGE(TRITONSERVER_LOG_VERBOSE,
-                        (std::string("Tensor ") + to_string(p1.first) + ": " + output_client_tensor_[i].name_ +
+                        (std::string("Tensor ") + to_string(p1.first) + ": " + output_client_tensor_[p1.first].name_ +
                          " dimension " + to_string(p1.second) + " is not -1")
                             .c_str());
             return TRITONSERVER_ErrorNew(TRITONSERVER_ERROR_UNSUPPORTED, (std::string("-1 dim find error")).c_str());
@@ -1294,7 +1294,7 @@ TRITONSERVER_Error *ModelState::CreateInputdimToOutputdim()
             // 表达式里的符号维在输入里找不到（NonZero/Unique 这类形状与输入无关的输出），
             // 说明该维的形状只能在 GE 执行完之后才能知道，跳过表达式映射、交给执行期处理
             LOG_MESSAGE(TRITONSERVER_LOG_INFO,
-                        (std::string("Tensor ") + to_string(p1.first) + ": " + output_client_tensor_[i].name_ +
+                        (std::string("Tensor ") + to_string(p1.first) + ": " + output_client_tensor_[p1.first].name_ +
                          " dimension " + to_string(p1.second) + " refers to '" + temp +
                          "' which is not an input dimension, shape will be resolved after execution")
                             .c_str());
