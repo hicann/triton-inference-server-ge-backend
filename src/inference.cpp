@@ -1785,7 +1785,7 @@ void Inference::ProcessFormulaCharacters(const std::string &formula, std::stack<
     for (size_t i = 0; i < formula.length(); i++) {
         char c = formula[i];
 
-        if (isdigit(c)) {
+        if (std::isdigit(static_cast<unsigned char>(c))) {
             // 处理数字（可能有多位）
             currentNumber += c;
         } else {
@@ -1856,7 +1856,11 @@ int Inference::EvaluatePostfix(const std::vector<std::string> &postfix)
     stack<int> calcStack;
 
     for (const string &token : postfix) {
-        if (isdigit(token[0]) || (token.length() > 1 && isdigit(token[1]))) {
+        if (token.empty()) {
+            continue;
+        }
+        if (std::isdigit(static_cast<unsigned char>(token[0])) ||
+            (token.length() > 1 && std::isdigit(static_cast<unsigned char>(token[1])))) {
             // 如果是数字，压入栈中
             calcStack.push(stoi(token));
         } else if (IsOperator(token[0])) {
